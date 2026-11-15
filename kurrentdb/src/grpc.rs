@@ -1086,7 +1086,8 @@ fn connection_state_machine(
                         Err(e) => {
                             error!("gRPC connection error: {}", e);
                             let _ = resp.send(Err(e));
-                            break;
+                            // Keep running: the next request discovers again.
+                            continue;
                         }
                         Ok(info) => {
                             debug!(
@@ -1120,7 +1121,10 @@ fn connection_state_machine(
                     match connection.next(request).await {
                         Err(e) => {
                             error!("gRPC connection error: {}", e);
-                            break;
+                            // Drop the failed connection and keep running: the
+                            // next request discovers again.
+                            handle_opt = None;
+                            continue;
                         }
                         Ok(info) => {
                             debug!(
@@ -1664,6 +1668,39 @@ mod node_selection_tests {
             // If after that we keep having the same selected node, it probably means
             // the implementation is wrong.
             panic!("Not random enough, someone broke the node selection implementation!");
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_state_machine_tests {
+    use crate::{ClientSettings, Error, grpc::GrpcClient};
+
+    // A failed discovery must not close the client: the next call discovers again.
+    #[tokio::test]
+    async fn test_failed_discovery_does_not_close_the_client() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let settings: ClientSettings =
+            format!("kurrentdb://127.0.0.1:{port}?tls=false&maxDiscoverAttempts=1")
+                .parse()
+                .expect("valid connection string");
+        let client = GrpcClient::create(tokio::runtime::Handle::current(), settings)
+            .expect("client created");
+
+        for attempt in 1..=2 {
+            let err = client
+                .current_selected_node()
+                .await
+                .err()
+                .expect("nothing listens on the port");
+
+            assert!(
+                matches!(err, Error::GrpcConnectionError(_)),
+                "attempt {attempt}: {err:?}"
+            );
         }
     }
 }
